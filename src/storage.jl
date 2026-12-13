@@ -299,62 +299,106 @@ end
 # Matching
 # ---------------------------------------------------------------------------------------
 
-const _FIND_DUPLICATES_SQL = """
-WITH common_hashes AS (
-    SELECT hash FROM fingerprints GROUP BY hash HAVING COUNT(*) > ?
+# The self-join emits Σ c² rows over hashes occurring c times, so its cost is controlled
+# by (1) dropping frequent hashes and (2) processing anchor tracks in chunks so that the
+# (pair, offset) aggregation never has to hold the whole join in memory.
+
+const _FP_TABLE = "_audiodedup_match_fp"
+const _HITS_TABLE = "_audiodedup_match_hits"
+const _BEST_TABLE = "_audiodedup_match_best"
+
+# Hits per (pair, exact offset) for anchor tracks in [lo, hi]. Kept per chunk so the
+# aggregation is bounded by the chunk's share of the join.
+const _CHUNK_PAIR_DT_SQL = """
+CREATE OR REPLACE TEMP TABLE $_HITS_TABLE AS
+SELECT a.track_id AS id_a, b.track_id AS id_b,
+       CAST(b.offset_t AS BIGINT) - CAST(a.offset_t AS BIGINT) AS dt,
+       COUNT(*) AS n
+FROM $_FP_TABLE a
+JOIN $_FP_TABLE b ON a.hash = b.hash AND a.track_id < b.track_id
+WHERE a.track_id BETWEEN ? AND ?
+GROUP BY ALL
+"""
+
+# Best-supported offset (±1 frame) per pair. A window sum over dt±1 is at most 3·max(n),
+# so pairs whose busiest offset has fewer than ⌈min/3⌉ hits are dropped before the window
+# (this removes nearly all chance pairs, which spread their few hits over many offsets).
+const _CHUNK_BEST_SQL = """
+INSERT INTO $_BEST_TABLE
+WITH candidate_pairs AS (
+    SELECT id_a, id_b FROM $_HITS_TABLE
+    GROUP BY ALL HAVING SUM(n) >= ? AND MAX(n) >= ?
 ),
-filtered_fp AS (
-    SELECT f.hash, f.track_id, f.offset_t
-    FROM fingerprints f
-    ANTI JOIN common_hashes c ON f.hash = c.hash
-),
-pair_dt AS (   -- hits per pair and exact frame offset
-    SELECT a.track_id AS id_a, b.track_id AS id_b,
-           CAST(b.offset_t AS BIGINT) - CAST(a.offset_t AS BIGINT) AS dt,
-           COUNT(*) AS n
-    FROM filtered_fp a
-    JOIN filtered_fp b ON a.hash = b.hash AND a.track_id < b.track_id
-    GROUP BY ALL
-),
-candidate_pairs AS (   -- cheap upper bound before the window
-    SELECT id_a, id_b FROM pair_dt GROUP BY ALL HAVING SUM(n) >= ?
-),
-smoothed AS (   -- sum over dt ± 1 frame so jitter at a bin edge doesn't split a match
+smoothed AS (
     SELECT p.id_a, p.id_b, p.dt,
            SUM(p.n) OVER w AS hits,
            SUM(p.n * p.dt) OVER w AS weighted_dt
-    FROM pair_dt p
+    FROM $_HITS_TABLE p
     SEMI JOIN candidate_pairs c ON p.id_a = c.id_a AND p.id_b = c.id_b
     WINDOW w AS (PARTITION BY p.id_a, p.id_b ORDER BY p.dt
                  RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)
-),
-best AS (   -- one row per pair: its best-supported offset
-    SELECT id_a, id_b, hits, weighted_dt / hits AS avg_dt
-    FROM smoothed
-    WHERE hits >= ?
-    QUALIFY row_number() OVER (PARTITION BY id_a, id_b ORDER BY hits DESC, abs(dt), dt) = 1
 )
+SELECT id_a, id_b, hits, weighted_dt / hits AS avg_dt
+FROM smoothed
+WHERE hits >= ?
+QUALIFY row_number() OVER (PARTITION BY id_a, id_b ORDER BY hits DESC, abs(dt), dt) = 1
+"""
+
+const _MATCHES_SQL = """
 SELECT t1.path AS track_a,
        t2.path AS track_b,
        m.avg_dt AS avg_dt,
        m.hits AS aligned_hits,
        CAST(m.hits AS DOUBLE) / LEAST(t1.hash_count, t2.hash_count) AS confidence
-FROM best m
+FROM $_BEST_TABLE m
 JOIN tracks t1 ON m.id_a = t1.track_id
 JOIN tracks t2 ON m.id_b = t2.track_id
 ORDER BY m.hits DESC, track_a, track_b
 """
 
+# Default hash-frequency cutoff: 1% of the library, clamped to [20, 500] rows.
+_default_freq_limit(ntracks) = clamp(ceil(Int, 0.01 * ntracks), 20, 500)
+
 """
-    find_duplicates(db; cfg = nothing, min_aligned_hashes = 30, max_hash_freq = 500)
-        -> Vector{DuplicateMatch}
+Split anchor tracks into contiguous id ranges whose estimated join output is about
+`target` rows each. A row in a hash shared by `c` rows joins with at most `c - 1` others.
+"""
+function _anchor_chunks(db::DuckDB.DB, target::Integer)
+    res = DBInterface.execute(db, """
+        SELECT track_id, SUM(c - 1) AS work
+        FROM $_FP_TABLE JOIN (SELECT hash, COUNT(*) AS c FROM $_FP_TABLE GROUP BY hash) USING (hash)
+        GROUP BY track_id ORDER BY track_id""")
+    chunks = Tuple{Int,Int,Int}[]   # (lo, hi, estimated rows)
+    lo, prev, acc = -1, -1, 0
+    for row in res
+        id, w = Int(row.track_id), Int(row.work)
+        if lo >= 0 && acc + w > target
+            push!(chunks, (lo, prev, acc))
+            lo, acc = -1, 0
+        end
+        lo < 0 && (lo = id)
+        acc += w
+        prev = id
+    end
+    lo >= 0 && push!(chunks, (lo, prev, acc))
+    return chunks
+end
+
+"""
+    find_duplicates(db; cfg = nothing, min_aligned_hashes = 30, max_hash_freq = nothing,
+                    chunk_rows = 20_000_000, progress = false) -> Vector{DuplicateMatch}
 
 Find pairs of indexed tracks sharing at least `min_aligned_hashes` hashes at a consistent
 time offset (±1 frame). Returns one match per pair, strongest first.
 
-Hashes occurring more than `max_hash_freq` times are ignored as uninformative (they also
-dominate the cost of the self-join). A value in `(0, 1)` is taken as a fraction of the
-number of indexed tracks.
+Hashes occurring more than `max_hash_freq` times are ignored as uninformative; they
+dominate the cost of the self-join, which grows with the square of a hash's frequency.
+A value in `(0, 1)` is taken as a fraction of the number of indexed tracks. The default
+(`nothing`) is 1% of the library, clamped to `[20, 500]`.
+
+Anchor tracks are processed in chunks producing about `chunk_rows` join rows each, which
+bounds peak memory (lower it if DuckDB runs out of memory). `progress = true` logs each
+chunk.
 
 `cfg` defaults to the configuration stored in the index; passing a different one throws.
 """
@@ -362,11 +406,15 @@ function find_duplicates(
     db::DuckDB.DB;
     cfg::Union{Nothing,FingerprintConfig} = nothing,
     min_aligned_hashes::Integer = 30,
-    max_hash_freq::Real = 500,
+    max_hash_freq::Union{Nothing,Real} = nothing,
+    chunk_rows::Integer = 20_000_000,
+    progress::Bool = false,
 )
     min_aligned_hashes >= 1 ||
         throw(ArgumentError("min_aligned_hashes must be ≥ 1, got $min_aligned_hashes"))
-    max_hash_freq > 0 || throw(ArgumentError("max_hash_freq must be positive, got $max_hash_freq"))
+    max_hash_freq === nothing || max_hash_freq > 0 ||
+        throw(ArgumentError("max_hash_freq must be positive, got $max_hash_freq"))
+    chunk_rows >= 1 || throw(ArgumentError("chunk_rows must be ≥ 1, got $chunk_rows"))
 
     stored = stored_config(db)
     stored === nothing && return DuplicateMatch[]
@@ -374,16 +422,44 @@ function find_duplicates(
         "cfg differs from the configuration this index was built with:\n" *
         "  index: $stored\n  given: $cfg"))
 
-    freq_limit = if max_hash_freq < 1
-        max(1, ceil(Int, max_hash_freq * _scalar(db, "SELECT COUNT(*) FROM tracks")))
+    ntracks = _scalar(db, "SELECT COUNT(*) FROM tracks")
+    freq_limit = if max_hash_freq === nothing
+        _default_freq_limit(ntracks)
+    elseif max_hash_freq < 1
+        max(1, ceil(Int, max_hash_freq * ntracks))
     else
         floor(Int, max_hash_freq)
     end
+    min_peak = cld(min_aligned_hashes, 3)
 
-    hop = hop_seconds(stored)
-    res = DBInterface.execute(db, _FIND_DUPLICATES_SQL, (freq_limit, min_aligned_hashes, min_aligned_hashes))
-    return [
-        DuplicateMatch(row.track_a, row.track_b, row.avg_dt * hop, row.aligned_hits, row.confidence)
-        for row in res
-    ]
+    try
+        # Hashes seen once can't match anything; frequent ones are uninformative.
+        DBInterface.execute(db, """
+            CREATE OR REPLACE TEMP TABLE $_FP_TABLE AS
+            SELECT hash, track_id, offset_t FROM fingerprints
+            SEMI JOIN (SELECT hash FROM fingerprints GROUP BY hash
+                       HAVING COUNT(*) BETWEEN 2 AND ?) USING (hash)""", (freq_limit,))
+        DBInterface.execute(db, """
+            CREATE OR REPLACE TEMP TABLE $_BEST_TABLE
+            (id_a INTEGER, id_b INTEGER, hits HUGEINT, avg_dt DOUBLE)""")
+        chunks = _anchor_chunks(db, chunk_rows)
+        progress && @info "Matching" tracks = ntracks max_hash_freq = freq_limit chunks = length(chunks) est_join_rows = sum(last, chunks; init = 0)
+        for (i, (lo, hi, est)) in enumerate(chunks)
+            t = @elapsed begin
+                DBInterface.execute(db, _CHUNK_PAIR_DT_SQL, (lo, hi))
+                DBInterface.execute(db, _CHUNK_BEST_SQL, (min_aligned_hashes, min_peak, min_aligned_hashes))
+            end
+            progress && @info "Chunk $i/$(length(chunks))" track_ids = lo:hi est_join_rows = est seconds = round(t; digits = 1)
+        end
+
+        hop = hop_seconds(stored)
+        return [
+            DuplicateMatch(row.track_a, row.track_b, row.avg_dt * hop, row.aligned_hits, row.confidence)
+            for row in DBInterface.execute(db, _MATCHES_SQL)
+        ]
+    finally
+        for name in (_FP_TABLE, _HITS_TABLE, _BEST_TABLE)
+            DBInterface.execute(db, "DROP TABLE IF EXISTS $name")
+        end
+    end
 end

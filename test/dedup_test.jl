@@ -125,6 +125,11 @@ end
         # Fractional max_hash_freq and explicit (matching) cfg are accepted
         @test length(find_duplicates(db; cfg = cfg, min_aligned_hashes = 20, max_hash_freq = 0.9)) <= 1
 
+        # Chunking doesn't change the result (chunk_rows = 1 puts each track in its own chunk)
+        @test find_duplicates(db; min_aligned_hashes = 20, chunk_rows = 1) == matches
+        @test find_duplicates(db; min_aligned_hashes = 20, max_hash_freq = 500) == matches
+        @test_throws ArgumentError find_duplicates(db; chunk_rows = 0)
+
         # A different config is rejected for both indexing and matching
         other = FingerprintConfig(t_rad = 6)
         @test_throws ArgumentError find_duplicates(db; cfg = other)

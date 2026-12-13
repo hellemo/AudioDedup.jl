@@ -75,16 +75,18 @@ The default `FingerprintConfig()` is tuned for **~3-minute music tracks**. Argum
 
 * **Short clips (5–30s sound effects / samples):** Lower `quantile_thresh` to `0.75` and `t_rad` to `6` to increase hash density, and lower `min_aligned_hashes` in `find_duplicates` to `12–15`.
 * **Long recordings (1h+ DJ mixes / podcasts):** Raise `min_aligned_hashes` to `60+` and increase `max_hash_freq` to `1500`.
+* **`max_hash_freq`** defaults to 1% of the number of indexed tracks, clamped to `[20, 500]`. Matching cost grows with the *square* of a hash's frequency, so raising it makes `find_duplicates` much slower (on a 2000-track test library, 20 → ~24M join rows, 500 → ~1.3 billion).
 * **`nfft`** may be at most ~2400 so that frequency bins fit the 10-bit hash fields.
 * **`max_hash_freq`** may also be given as a fraction in `(0, 1)` of the number of indexed tracks.
 
 ### Scaling to 100k+ Tracks
-Before calling `find_duplicates` on tens of millions of fingerprint rows, configure DuckDB's memory ceiling and disk spill directory:
+`find_duplicates` processes anchor tracks in chunks of about `chunk_rows` join rows (default 20M), so peak memory stays bounded however large the library gets; lower `chunk_rows` if DuckDB runs out of memory, and pass `progress = true` to log each chunk. You can also cap DuckDB's memory and thread use and set a disk spill directory:
 
 ```julia
 using DBInterface
 DBInterface.execute(db, """
     SET memory_limit = '8GB';
+    SET threads = 4;
     SET temp_directory = '/tmp/duckdb_spill';
 """)
 ```
