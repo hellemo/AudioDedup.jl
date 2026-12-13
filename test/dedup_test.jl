@@ -131,6 +131,12 @@ end
         @test find_duplicates(db; min_aligned_hashes = 20, max_hash_freq = 500) == matches
         @test_throws ArgumentError find_duplicates(db; chunk_rows = 0)
 
+        # Grouping: the lossless original is kept, the MP3 is a deletion candidate
+        groups = duplicate_groups(matches)
+        @test length(groups) == 1
+        @test groups[1].keep == abspath(file_a)
+        @test groups[1].candidates == [abspath(file_b)]
+
         # A different config is rejected for both indexing and matching
         other = FingerprintConfig(t_rad = 6)
         @test_throws ArgumentError find_duplicates(db; cfg = other)
@@ -183,5 +189,58 @@ end
         """)
         @test all(r -> r.hash_count == r.n, counts)
         @test length(get_indexed_paths(db)) == 6
+    end
+end
+
+@testitem "Duplicate groups & report" begin
+    using AudioDedup
+    mktempdir() do dir
+        f(name, bytes) = (p = joinpath(dir, name); write(p, zeros(UInt8, bytes)); p)
+        cd1_mp3 = f("cd1 \"best of\".mp3", 3000)
+        cd2_mp3 = f("cd2.mp3", 5000)          # larger mp3 beats smaller mp3
+        cd3_flac = f("cd3.flac", 1000)        # lossless beats any mp3
+        other_a, other_b = f("x.mp3", 10), f("y.mp3", 10)   # tie on score → alphabetical
+        weak_a, weak_b = f("weak1.ogg", 10), f("weak2.ogg", 10)
+
+        m(a, b, c, dt = 0.0) = DuplicateMatch(a, b, dt, 100, c)
+        matches = [
+            m(cd1_mp3, cd2_mp3, 0.9, 1.5),
+            m(cd2_mp3, cd3_flac, 0.8),        # cd1–cd3 only linked through cd2
+            m(other_b, other_a, 0.7),
+            m(weak_a, weak_b, 0.05),
+        ]
+
+        groups = duplicate_groups(matches)
+        @test length.(groups) == [3, 2, 2]
+        g = groups[1]
+        @test g.keep == cd3_flac
+        @test g.candidates == [cd2_mp3, cd1_mp3]
+        @test length(g.matches) == 2
+        gx = only(filter(g -> other_a in AudioDedup.members(g), groups))
+        @test gx.keep == other_a && gx.candidates == [other_b]
+        @test groups[2].keep == weak_a     # equal-size groups ordered by kept path
+
+        # Low-confidence links are dropped
+        @test length(duplicate_groups(matches; min_confidence = 0.1)) == 2
+
+        # Custom score: prefer the file on "cd1"
+        g1 = duplicate_groups(matches; score = p -> occursin("cd1", p))[1]
+        @test g1.keep == cd1_mp3
+
+        @test isempty(duplicate_groups(DuplicateMatch[]))
+
+        io = IOBuffer()
+        write_duplicate_report(io, groups)
+        lines = split(String(take!(io)), '\n'; keepempty = false)
+        @test lines[1] == "group,action,path,format,size_bytes,confidence,offset_seconds"
+        @test length(lines) == 1 + 7
+        @test lines[2] == "1,keep,\"$cd3_flac\",flac,1000,,"
+        @test lines[3] == "1,delete?,\"$cd2_mp3\",mp3,5000,0.8,0.0"
+        # cd1 only matched cd2, not the kept file: no confidence/offset; quotes escaped
+        @test lines[4] == "1,delete?,\"$(replace(cd1_mp3, '"' => "\"\""))\",mp3,3000,,"
+
+        path = joinpath(dir, "report.csv")
+        write_duplicate_report(path, groups)
+        @test countlines(path) == 8
     end
 end

@@ -60,6 +60,31 @@ for m in duplicates
 end
 ```
 
+## Reviewing Duplicate Groups
+
+The same song often appears on several CDs (album, compilation, box set). `duplicate_groups` merges the pairwise matches into groups of mutually duplicate tracks and suggests which copy to keep:
+
+```julia
+groups = duplicate_groups(duplicates)   # largest groups first
+
+for g in groups
+    println("KEEP    ", g.keep)
+    foreach(p -> println("delete? ", p), g.candidates)
+end
+
+# One row per file, for review in a spreadsheet (edit the `action` column)
+write_duplicate_report("duplicates.csv", groups)
+```
+
+The kept copy is chosen by `keep_score`: lossless formats (FLAC/WAV/AIFF/APE/WavPack) first, then Opus/OGG/M4A/AAC, then MP3/WMA, and within a format the largest file (≈ highest bitrate). Ties go to the shortest path. Pass your own ranking (higher wins), e.g. to prefer the original albums over compilations:
+
+```julia
+groups = duplicate_groups(duplicates;
+    score = p -> (!occursin("Compilations", p), keep_score(p)...))
+```
+
+Groups are formed transitively (A~B and B~C puts A, B and C together). Use `min_confidence` (e.g. `0.2`) to drop weak matches, such as a remix that only shares part of the audio, so they don't chain unrelated versions into one group. The CSV report columns are `group, action, path, format, size_bytes, confidence, offset_seconds`, where `confidence` and `offset_seconds` are relative to the kept file.
+
 ## Tuning Guide
 
 ### DSP Parameters (`FingerprintConfig`)
