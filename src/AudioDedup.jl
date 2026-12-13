@@ -4,6 +4,7 @@ using DBInterface
 using DSP: spectrogram, power, hanning
 using DuckDB
 using FFMPEG
+using ProgressMeter: Progress, next!, update!, finish!
 using Statistics: quantile!
 
 export FingerprintConfig, DuplicateMatch, Fingerprint

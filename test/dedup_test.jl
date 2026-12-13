@@ -109,7 +109,7 @@ end
         write_audio_file(file_c, generate_synthetic_track(999, 20.0; fs = cfg.fs); fs = cfg.fs)
 
         db = init_db(":memory:")
-        @test index_files!(db, [file_a, file_b, file_c]; cfg = cfg) == 3
+        @test index_files!(db, [file_a, file_b, file_c]; cfg = cfg, progress = true) == 3
         @test stored_config(db) == cfg
 
         matches = find_duplicates(db; min_aligned_hashes = 20)
@@ -127,6 +127,7 @@ end
 
         # Chunking doesn't change the result (chunk_rows = 1 puts each track in its own chunk)
         @test find_duplicates(db; min_aligned_hashes = 20, chunk_rows = 1) == matches
+        @test find_duplicates(db; min_aligned_hashes = 20, chunk_rows = 1, progress = true) == matches
         @test find_duplicates(db; min_aligned_hashes = 20, max_hash_freq = 500) == matches
         @test_throws ArgumentError find_duplicates(db; chunk_rows = 0)
 

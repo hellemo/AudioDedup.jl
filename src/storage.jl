@@ -195,7 +195,7 @@ end
 """
     index_files!(db, files; cfg = FingerprintConfig(), batch_size = 256,
                  checkpoint_interval = 5_000, normalize_paths = true, on_error = :warn,
-                 retry_failed = false, ntasks = Threads.nthreads()) -> Int
+                 retry_failed = false, ntasks = Threads.nthreads(), progress = false) -> Int
 
 Fingerprint `files` (any iterable of paths) and add them to the index; returns the
 number of newly indexed tracks.
@@ -207,6 +207,8 @@ that failed in a previous run unless `retry_failed = true`.
 
 `on_error` is `:warn` (log and record the failure), `:skip` (record silently) or
 `:throw` (commit finished work, then rethrow the original exception).
+
+`progress = true` shows a progress bar with throughput and ETA.
 """
 function index_files!(
     db::DuckDB.DB,
@@ -218,6 +220,7 @@ function index_files!(
     on_error::Symbol = :warn,
     retry_failed::Bool = false,
     ntasks::Integer = Threads.nthreads(),
+    progress::Bool = false,
 )
     on_error in (:warn, :skip, :throw) ||
         throw(ArgumentError("on_error must be :warn, :skip or :throw, got :$on_error"))
@@ -260,7 +263,9 @@ function index_files!(
     next_id = Int32(_scalar(db, "SELECT COALESCE(MAX(track_id), 0) FROM tracks"))
     batch = _Batch()
     indexed = 0
+    nfailed = 0
     since_checkpoint = 0
+    prog = Progress(length(pending); desc = "Indexing: ", enabled = progress, showspeed = true)
     try
         for (path, res) in results
             if res isa _Failure
@@ -270,6 +275,7 @@ function index_files!(
                 end
                 on_error === :warn && @warn "Skipping unreadable file" filepath = path exception = res.err
                 _push_failure!(batch, path, res.err)
+                nfailed += 1
             else
                 next_id += Int32(1)
                 _push_track!(batch, next_id, path, res)
@@ -283,8 +289,10 @@ function index_files!(
                     since_checkpoint = 0
                 end
             end
+            next!(prog; showvalues = ((:failed, nfailed),))
         end
         indexed += _commit!(db, batch)
+        finish!(prog)
     finally
         # On error/interrupt: stop workers after their current file and wait for them so
         # no FFmpeg processes outlive this call.
@@ -397,8 +405,8 @@ A value in `(0, 1)` is taken as a fraction of the number of indexed tracks. The 
 (`nothing`) is 1% of the library, clamped to `[20, 500]`.
 
 Anchor tracks are processed in chunks producing about `chunk_rows` join rows each, which
-bounds peak memory (lower it if DuckDB runs out of memory). `progress = true` logs each
-chunk.
+bounds peak memory (lower it if DuckDB runs out of memory). `progress = true` shows a
+progress bar over the chunks, weighted by their estimated work.
 
 `cfg` defaults to the configuration stored in the index; passing a different one throws.
 """
@@ -432,6 +440,7 @@ function find_duplicates(
     end
     min_peak = cld(min_aligned_hashes, 3)
 
+    progress && @info "Preparing fingerprints for matching" tracks = ntracks max_hash_freq = freq_limit
     try
         # Hashes seen once can't match anything; frequent ones are uninformative.
         DBInterface.execute(db, """
@@ -443,14 +452,16 @@ function find_duplicates(
             CREATE OR REPLACE TEMP TABLE $_BEST_TABLE
             (id_a INTEGER, id_b INTEGER, hits HUGEINT, avg_dt DOUBLE)""")
         chunks = _anchor_chunks(db, chunk_rows)
-        progress && @info "Matching" tracks = ntracks max_hash_freq = freq_limit chunks = length(chunks) est_join_rows = sum(last, chunks; init = 0)
+        total = sum(last, chunks; init = 0)
+        prog = Progress(max(total, 1); desc = "Matching: ", enabled = progress)
+        done = 0
         for (i, (lo, hi, est)) in enumerate(chunks)
-            t = @elapsed begin
-                DBInterface.execute(db, _CHUNK_PAIR_DT_SQL, (lo, hi))
-                DBInterface.execute(db, _CHUNK_BEST_SQL, (min_aligned_hashes, min_peak, min_aligned_hashes))
-            end
-            progress && @info "Chunk $i/$(length(chunks))" track_ids = lo:hi est_join_rows = est seconds = round(t; digits = 1)
+            DBInterface.execute(db, _CHUNK_PAIR_DT_SQL, (lo, hi))
+            DBInterface.execute(db, _CHUNK_BEST_SQL, (min_aligned_hashes, min_peak, min_aligned_hashes))
+            done += est
+            update!(prog, done; showvalues = ((:chunk, "$i/$(length(chunks))"),))
         end
+        finish!(prog)
 
         hop = hop_seconds(stored)
         return [

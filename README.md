@@ -44,13 +44,14 @@ newly_indexed = index_files!(
     files;
     batch_size = 256,
     checkpoint_interval = 5_000,
-    on_error = :warn
+    on_error = :warn,
+    progress = true     # progress bar with throughput and ETA
 )
 println("Indexed $newly_indexed new tracks.")
 
 # 4. Find duplicate pairs and their relative time offsets
 #    (offset_seconds > 0 means the shared audio starts later in track_b)
-duplicates = find_duplicates(db; min_aligned_hashes = 30)
+duplicates = find_duplicates(db; min_aligned_hashes = 30, progress = true)
 
 for m in duplicates
     println("Match (confidence=$(round(m.confidence, digits=2)), offset=$(round(m.offset_seconds, digits=2))s):")
@@ -80,7 +81,7 @@ The default `FingerprintConfig()` is tuned for **~3-minute music tracks**. Argum
 * **`max_hash_freq`** may also be given as a fraction in `(0, 1)` of the number of indexed tracks.
 
 ### Scaling to 100k+ Tracks
-`find_duplicates` processes anchor tracks in chunks of about `chunk_rows` join rows (default 20M), so peak memory stays bounded however large the library gets; lower `chunk_rows` if DuckDB runs out of memory, and pass `progress = true` to log each chunk. You can also cap DuckDB's memory and thread use and set a disk spill directory:
+`find_duplicates` processes anchor tracks in chunks of about `chunk_rows` join rows (default 20M), so peak memory stays bounded however large the library gets; lower `chunk_rows` if DuckDB runs out of memory, and pass `progress = true` for a progress bar. You can also cap DuckDB's memory and thread use and set a disk spill directory:
 
 ```julia
 using DBInterface
