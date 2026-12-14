@@ -6,21 +6,31 @@
 
     uniform(rng, lo, hi) = lo + (hi - lo) * rand(rng)
 
+    # Music-like signal: notes with sharp attacks and decaying harmonics. Onsets anchor the
+    # spectral peaks in time, so (as with real music) fingerprints survive lossy
+    # re-encoding; steady tones would make peak positions depend on encoder noise.
     function generate_synthetic_track(seed::Int, duration_sec::Real; fs::Int = 11025)
         rng = MersenneTwister(seed)
         n = round(Int, duration_sec * fs)
-        t = (0:(n-1)) ./ fs
         sig = zeros(Float32, n)
-
-        for _ = 1:18
-            f0 = uniform(rng, 180.0, 4200.0)
-            fm = uniform(rng, 0.2, 3.5)
-            phase = uniform(rng, 0.0, 2π)
-            amp = uniform(rng, 0.05, 0.25)
-            @. sig += Float32(amp * sin(2π * f0 * t + 2.5 * sin(2π * fm * t + phase)))
+        t0 = 0.0
+        while t0 < duration_sec
+            for _ = 1:rand(rng, 1:3)                        # chords of 1–3 notes
+                f0 = 110 * 2^(rand(rng, 0:36) / 12)          # 110–880 Hz fundamentals
+                len = uniform(rng, 0.15, 0.65)
+                amp = uniform(rng, 0.1, 0.3)
+                i0 = floor(Int, t0 * fs) + 1
+                for i = i0:min(n, i0 + round(Int, len * fs))
+                    τ = (i - i0) / fs
+                    env = amp * exp(-τ / (0.3 * len)) * min(1.0, τ / 0.005)
+                    for h = 1:4
+                        sig[i] += Float32(env / h * sin(2π * h * f0 * τ))
+                    end
+                end
+            end
+            t0 += uniform(rng, 0.1, 0.4)
         end
-
-        sig .+= 0.03f0 .* randn(rng, Float32, n)
+        sig .+= 0.01f0 .* randn(rng, Float32, n)
         return sig
     end
 
@@ -189,6 +199,7 @@ end
         """)
         @test all(r -> r.hash_count == r.n, counts)
         @test length(get_indexed_paths(db)) == 6
+        DBInterface.close!(db)   # Windows can't delete the temp dir while the file is open
     end
 end
 
@@ -196,7 +207,7 @@ end
     using AudioDedup
     mktempdir() do dir
         f(name, bytes) = (p = joinpath(dir, name); write(p, zeros(UInt8, bytes)); p)
-        cd1_mp3 = f("cd1 \"best of\".mp3", 3000)
+        cd1_mp3 = f("cd1, best of.mp3", 3000)   # comma must be quoted in the CSV
         cd2_mp3 = f("cd2.mp3", 5000)          # larger mp3 beats smaller mp3
         cd3_flac = f("cd3.flac", 1000)        # lossless beats any mp3
         other_a, other_b = f("x.mp3", 10), f("y.mp3", 10)   # tie on score → alphabetical
@@ -236,8 +247,10 @@ end
         @test length(lines) == 1 + 7
         @test lines[2] == "1,keep,\"$cd3_flac\",flac,1000,,"
         @test lines[3] == "1,delete?,\"$cd2_mp3\",mp3,5000,0.8,0.0"
-        # cd1 only matched cd2, not the kept file: no confidence/offset; quotes escaped
-        @test lines[4] == "1,delete?,\"$(replace(cd1_mp3, '"' => "\"\""))\",mp3,3000,,"
+        # cd1 only matched cd2, not the kept file: no confidence/offset
+        @test lines[4] == "1,delete?,\"$cd1_mp3\",mp3,3000,,"
+        # Quotes are doubled (tested directly: '"' is not allowed in Windows file names)
+        @test AudioDedup._csv("a \"b\".mp3") == "\"a \"\"b\"\".mp3\""
 
         path = joinpath(dir, "report.csv")
         write_duplicate_report(path, groups)
