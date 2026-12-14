@@ -1,7 +1,7 @@
 @testsnippet AudioTestHelpers begin
     using Random
     using FFMPEG
-    using DBInterface
+    using DBInterface, DuckDB
     using AudioDedup
 
     uniform(rng, lo, hi) = lo + (hi - lo) * rand(rng)
@@ -199,7 +199,7 @@ end
         # (the file must be released: Windows can't reopen or delete a locked file)
         close_db!(db)
         db = init_db(db_path)
-        res = DBInterface.execute(db, """
+        res = DuckDB.execute(db, """
             SELECT t.hash_count, COUNT(f.hash) AS n
             FROM tracks t LEFT JOIN fingerprints f USING (track_id)
             GROUP BY t.track_id, t.hash_count

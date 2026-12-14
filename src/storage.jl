@@ -1,19 +1,25 @@
 # Bumped whenever the hash layout changes; indexes built with another version are rejected.
 const HASH_VERSION = 2
 
-# DuckDB.jl frees a query result only when it is garbage-collected, and an open result
-# keeps the database file open (locked, on Windows) even after `close!(db)`. These
-# helpers free every result as soon as it has been read.
-_exec(db, sql, params = ()) = (DBInterface.close!(DBInterface.execute(db, sql, params)); nothing)
-
+# `DBInterface.execute(db, sql)` leaves the prepared statement it creates to the garbage
+# collector, and DuckDB.jl frees query results only when collected; either keeps the
+# database file open (locked, on Windows) even after `close!(db)`. These helpers close
+# both as soon as the result has been read.
 function _query(f, db, sql, params = ())
-    res = DBInterface.execute(db, sql, params)
+    stmt = DBInterface.prepare(db, sql)
     try
-        return f(res)
+        res = DBInterface.execute(stmt, params)
+        try
+            return f(res)
+        finally
+            DBInterface.close!(res)
+        end
     finally
-        DBInterface.close!(res)
+        DBInterface.close!(stmt)
     end
 end
+
+_exec(db, sql, params = ()) = _query(_ -> nothing, db, sql, params)
 
 """
     init_db(db_path = ":memory:") -> DuckDB.DB
@@ -52,8 +58,9 @@ end
 
 Close the index and release its database file. Use this instead of `close!(db)` when the
 file will be reopened, moved or deleted in the same Julia session (on Windows, an open
-file can't be). DuckDB.jl leaves some internal query objects to the garbage collector,
-and they keep the file open until collected, so this also runs a full GC.
+file can't be). Statements and results that DuckDB.jl leaves to the garbage collector
+(e.g. from your own `DBInterface.execute(db, sql)` calls) keep the file open until they
+are collected, so this also runs a full GC.
 """
 function close_db!(db::DuckDB.DB)
     DBInterface.close!(db)
