@@ -60,7 +60,7 @@ hop_seconds(cfg::FingerprintConfig) = (cfg.nfft - cfg.noverlap) / cfg.fs
 """
     DuplicateMatch
 
-A detected duplicate pair. `offset_seconds` is the time shift of `track_b` relative to
+A detected duplicate pair (`track_a` sorts before `track_b`). `offset_seconds` is the time shift of `track_b` relative to
 `track_a`: positive means the shared content starts later in `track_b`.
 `confidence` is `aligned_hits / min(hash_count_a, hash_count_b)`.
 """

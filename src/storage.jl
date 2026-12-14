@@ -353,9 +353,10 @@ QUALIFY row_number() OVER (PARTITION BY id_a, id_b ORDER BY hits DESC, abs(dt), 
 """
 
 const _MATCHES_SQL = """
-SELECT t1.path AS track_a,
-       t2.path AS track_b,
-       m.avg_dt AS avg_dt,
+-- Orient each pair by path (track ids depend on the order parallel indexing finished).
+SELECT LEAST(t1.path, t2.path) AS track_a,
+       GREATEST(t1.path, t2.path) AS track_b,
+       CASE WHEN t1.path <= t2.path THEN m.avg_dt ELSE -m.avg_dt END AS avg_dt,
        m.hits AS aligned_hits,
        CAST(m.hits AS DOUBLE) / LEAST(t1.hash_count, t2.hash_count) AS confidence
 FROM $_BEST_TABLE m
@@ -397,7 +398,8 @@ end
                     chunk_rows = 20_000_000, progress = false) -> Vector{DuplicateMatch}
 
 Find pairs of indexed tracks sharing at least `min_aligned_hashes` hashes at a consistent
-time offset (±1 frame). Returns one match per pair, strongest first.
+time offset (±1 frame). Returns one match per pair, strongest first, with `track_a`
+the alphabetically first path.
 
 Hashes occurring more than `max_hash_freq` times are ignored as uninformative; they
 dominate the cost of the self-join, which grows with the square of a hash's frequency.

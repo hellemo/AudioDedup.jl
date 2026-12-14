@@ -34,6 +34,9 @@
         return sig
     end
 
+    # Results/statements awaiting GC keep DuckDB's file open (and locked on Windows).
+    close_db!(db) = (DBInterface.close!(db); GC.gc(); GC.gc())
+
     function write_audio_file(filepath::AbstractString, samples::Vector{Float32}; fs::Int = 11025)
         raw_path = filepath * ".f32"
         write(raw_path, reinterpret(UInt8, samples))
@@ -141,6 +144,12 @@ end
         @test find_duplicates(db; min_aligned_hashes = 20, max_hash_freq = 500) == matches
         @test_throws ArgumentError find_duplicates(db; chunk_rows = 0)
 
+        # Pair orientation doesn't depend on track ids (indexing order)
+        db2 = init_db(":memory:")
+        index_files!(db2, [file_b]; cfg = cfg)
+        index_files!(db2, [file_c, file_a]; cfg = cfg, ntasks = 1)
+        @test find_duplicates(db2; min_aligned_hashes = 20) == matches
+
         # Grouping: the lossless original is kept, the MP3 is a deletion candidate
         groups = duplicate_groups(matches)
         @test length(groups) == 1
@@ -190,7 +199,7 @@ end
         @test_throws ErrorException index_files!(db, [bad_file]; opts..., on_error = :throw, retry_failed = true)
 
         # Every track has all its fingerprints, and the index survives a reopen
-        DBInterface.close!(db)
+        close_db!(db)
         db = init_db(db_path)
         counts = DBInterface.execute(db, """
             SELECT t.hash_count, COUNT(f.hash) AS n
@@ -199,7 +208,7 @@ end
         """)
         @test all(r -> r.hash_count == r.n, counts)
         @test length(get_indexed_paths(db)) == 6
-        DBInterface.close!(db)   # Windows can't delete the temp dir while the file is open
+        close_db!(db)   # Windows can't delete the temp dir while the file is open
     end
 end
 
