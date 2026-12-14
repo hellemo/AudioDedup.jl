@@ -1,6 +1,20 @@
 # Bumped whenever the hash layout changes; indexes built with another version are rejected.
 const HASH_VERSION = 2
 
+# DuckDB.jl frees a query result only when it is garbage-collected, and an open result
+# keeps the database file open (locked, on Windows) even after `close!(db)`. These
+# helpers free every result as soon as it has been read.
+_exec(db, sql, params = ()) = (DBInterface.close!(DBInterface.execute(db, sql, params)); nothing)
+
+function _query(f, db, sql, params = ())
+    res = DBInterface.execute(db, sql, params)
+    try
+        return f(res)
+    finally
+        DBInterface.close!(res)
+    end
+end
+
 """
     init_db(db_path = ":memory:") -> DuckDB.DB
 
@@ -28,12 +42,26 @@ function init_db(db_path::AbstractString = ":memory:")
                value VARCHAR
            )""",
     )
-        DBInterface.execute(db, sql)
+        _exec(db, sql)
     end
     return db
 end
 
-_paths(db, sql) = Set{String}(String(row.path) for row in DBInterface.execute(db, sql))
+"""
+    close_db!(db)
+
+Close the index and release its database file. Use this instead of `close!(db)` when the
+file will be reopened, moved or deleted in the same Julia session (on Windows, an open
+file can't be). DuckDB.jl leaves some internal query objects to the garbage collector,
+and they keep the file open until collected, so this also runs a full GC.
+"""
+function close_db!(db::DuckDB.DB)
+    DBInterface.close!(db)
+    GC.gc(true)
+    return nothing
+end
+
+_paths(db, sql) = _query(res -> Set{String}(String(row.path) for row in res), db, sql)
 
 """
     get_indexed_paths(db) -> Set{String}
@@ -54,7 +82,7 @@ get_failed_paths(db::DuckDB.DB) = _paths(db, "SELECT path FROM failed")
 # Stored fingerprint configuration
 # ---------------------------------------------------------------------------------------
 
-_scalar(db, sql, params = ()) = first(DBInterface.execute(db, sql, params))[1]
+_scalar(db, sql, params = ()) = _query(res -> first(res)[1], db, sql, params)
 
 """
     stored_config(db) -> Union{FingerprintConfig,Nothing}
@@ -62,9 +90,9 @@ _scalar(db, sql, params = ()) = first(DBInterface.execute(db, sql, params))[1]
 The `FingerprintConfig` the index was built with, or `nothing` for an empty index.
 """
 function stored_config(db::DuckDB.DB)
-    kv = Dict{String,String}(
-        String(r.key) => String(r.value) for r in DBInterface.execute(db, "SELECT key, value FROM config")
-    )
+    kv = _query(db, "SELECT key, value FROM config") do res
+        Dict{String,String}(String(r.key) => String(r.value) for r in res)
+    end
     if isempty(kv)
         _scalar(db, "SELECT COUNT(*) FROM tracks") == 0 || error(
             "This index was created by an older AudioDedup version with an incompatible " *
@@ -82,15 +110,15 @@ end
 function _check_or_store_config!(db::DuckDB.DB, cfg::FingerprintConfig)
     stored = stored_config(db)
     if stored === nothing
-        DBInterface.execute(db, "BEGIN TRANSACTION")
+        _exec(db, "BEGIN TRANSACTION")
         try
-            DBInterface.execute(db, "INSERT INTO config VALUES (?, ?)", ("hash_version", string(HASH_VERSION)))
+            _exec(db, "INSERT INTO config VALUES (?, ?)", ("hash_version", string(HASH_VERSION)))
             for k in fieldnames(FingerprintConfig)
-                DBInterface.execute(db, "INSERT INTO config VALUES (?, ?)", (String(k), string(getfield(cfg, k))))
+                _exec(db, "INSERT INTO config VALUES (?, ?)", (String(k), string(getfield(cfg, k))))
             end
-            DBInterface.execute(db, "COMMIT")
+            _exec(db, "COMMIT")
         catch
-            DBInterface.execute(db, "ROLLBACK")
+            _exec(db, "ROLLBACK")
             rethrow()
         end
     elseif stored != cfg
@@ -152,15 +180,15 @@ function _commit!(db::DuckDB.DB, b::_Batch)
     DuckDB.register_table(db, (track_id = b.track_id, path = b.path, hash_count = b.hash_count), "_audiodedup_tracks")
     DuckDB.register_table(db, (path = b.failed_path, error = b.failed_msg), "_audiodedup_failed")
     try
-        DBInterface.execute(db, "BEGIN TRANSACTION")
+        _exec(db, "BEGIN TRANSACTION")
         try
-            DBInterface.execute(db, "INSERT INTO fingerprints SELECT hash, track_id, offset_t FROM _audiodedup_fp")
-            DBInterface.execute(db, "INSERT INTO tracks SELECT track_id, path, hash_count FROM _audiodedup_tracks")
-            DBInterface.execute(db, "DELETE FROM failed WHERE path IN (SELECT path FROM _audiodedup_tracks)")
-            DBInterface.execute(db, "INSERT OR REPLACE INTO failed SELECT path, error FROM _audiodedup_failed")
-            DBInterface.execute(db, "COMMIT")
+            _exec(db, "INSERT INTO fingerprints SELECT hash, track_id, offset_t FROM _audiodedup_fp")
+            _exec(db, "INSERT INTO tracks SELECT track_id, path, hash_count FROM _audiodedup_tracks")
+            _exec(db, "DELETE FROM failed WHERE path IN (SELECT path FROM _audiodedup_tracks)")
+            _exec(db, "INSERT OR REPLACE INTO failed SELECT path, error FROM _audiodedup_failed")
+            _exec(db, "COMMIT")
         catch
-            DBInterface.execute(db, "ROLLBACK")
+            _exec(db, "ROLLBACK")
             rethrow()
         end
     finally
@@ -285,7 +313,7 @@ function index_files!(
                 indexed += n
                 since_checkpoint += n
                 if since_checkpoint >= checkpoint_interval
-                    DBInterface.execute(db, "CHECKPOINT")
+                    _exec(db, "CHECKPOINT")
                     since_checkpoint = 0
                 end
             end
@@ -373,14 +401,15 @@ Split anchor tracks into contiguous id ranges whose estimated join output is abo
 `target` rows each. A row in a hash shared by `c` rows joins with at most `c - 1` others.
 """
 function _anchor_chunks(db::DuckDB.DB, target::Integer)
-    res = DBInterface.execute(db, """
+    work = _query(db, """
         SELECT track_id, SUM(c - 1) AS work
         FROM $_FP_TABLE JOIN (SELECT hash, COUNT(*) AS c FROM $_FP_TABLE GROUP BY hash) USING (hash)
-        GROUP BY track_id ORDER BY track_id""")
+        GROUP BY track_id ORDER BY track_id""") do res
+        [(Int(row.track_id), Int(row.work)) for row in res]
+    end
     chunks = Tuple{Int,Int,Int}[]   # (lo, hi, estimated rows)
     lo, prev, acc = -1, -1, 0
-    for row in res
-        id, w = Int(row.track_id), Int(row.work)
+    for (id, w) in work
         if lo >= 0 && acc + w > target
             push!(chunks, (lo, prev, acc))
             lo, acc = -1, 0
@@ -445,12 +474,12 @@ function find_duplicates(
     progress && @info "Preparing fingerprints for matching" tracks = ntracks max_hash_freq = freq_limit
     try
         # Hashes seen once can't match anything; frequent ones are uninformative.
-        DBInterface.execute(db, """
+        _exec(db, """
             CREATE OR REPLACE TEMP TABLE $_FP_TABLE AS
             SELECT hash, track_id, offset_t FROM fingerprints
             SEMI JOIN (SELECT hash FROM fingerprints GROUP BY hash
                        HAVING COUNT(*) BETWEEN 2 AND ?) USING (hash)""", (freq_limit,))
-        DBInterface.execute(db, """
+        _exec(db, """
             CREATE OR REPLACE TEMP TABLE $_BEST_TABLE
             (id_a INTEGER, id_b INTEGER, hits HUGEINT, avg_dt DOUBLE)""")
         chunks = _anchor_chunks(db, chunk_rows)
@@ -458,21 +487,21 @@ function find_duplicates(
         prog = Progress(max(total, 1); desc = "Matching: ", enabled = progress)
         done = 0
         for (i, (lo, hi, est)) in enumerate(chunks)
-            DBInterface.execute(db, _CHUNK_PAIR_DT_SQL, (lo, hi))
-            DBInterface.execute(db, _CHUNK_BEST_SQL, (min_aligned_hashes, min_peak, min_aligned_hashes))
+            _exec(db, _CHUNK_PAIR_DT_SQL, (lo, hi))
+            _exec(db, _CHUNK_BEST_SQL, (min_aligned_hashes, min_peak, min_aligned_hashes))
             done += est
             update!(prog, done; showvalues = ((:chunk, "$i/$(length(chunks))"),))
         end
         finish!(prog)
 
         hop = hop_seconds(stored)
-        return [
-            DuplicateMatch(row.track_a, row.track_b, row.avg_dt * hop, row.aligned_hits, row.confidence)
-            for row in DBInterface.execute(db, _MATCHES_SQL)
-        ]
+        return _query(db, _MATCHES_SQL) do res
+            [DuplicateMatch(row.track_a, row.track_b, row.avg_dt * hop, row.aligned_hits, row.confidence)
+             for row in res]
+        end
     finally
         for name in (_FP_TABLE, _HITS_TABLE, _BEST_TABLE)
-            DBInterface.execute(db, "DROP TABLE IF EXISTS $name")
+            _exec(db, "DROP TABLE IF EXISTS $name")
         end
     end
 end

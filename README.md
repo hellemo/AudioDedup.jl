@@ -60,6 +60,8 @@ for m in duplicates
 end
 ```
 
+When you're done, close the index with `close_db!(db)`. Unlike `DBInterface.close!`, it also releases the database file right away, which matters if you reopen, move or delete it in the same Julia session (on Windows, an open file can't be).
+
 ## Reviewing Duplicate Groups
 
 The same song often appears on several CDs (album, compilation, box set). `duplicate_groups` merges the pairwise matches into groups of mutually duplicate tracks and suggests which copy to keep:

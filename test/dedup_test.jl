@@ -34,9 +34,6 @@
         return sig
     end
 
-    # Results/statements awaiting GC keep DuckDB's file open (and locked on Windows).
-    close_db!(db) = (DBInterface.close!(db); GC.gc(); GC.gc())
-
     function write_audio_file(filepath::AbstractString, samples::Vector{Float32}; fs::Int = 11025)
         raw_path = filepath * ".f32"
         write(raw_path, reinterpret(UInt8, samples))
@@ -199,16 +196,18 @@ end
         @test_throws ErrorException index_files!(db, [bad_file]; opts..., on_error = :throw, retry_failed = true)
 
         # Every track has all its fingerprints, and the index survives a reopen
+        # (the file must be released: Windows can't reopen or delete a locked file)
         close_db!(db)
         db = init_db(db_path)
-        counts = DBInterface.execute(db, """
+        res = DBInterface.execute(db, """
             SELECT t.hash_count, COUNT(f.hash) AS n
             FROM tracks t LEFT JOIN fingerprints f USING (track_id)
             GROUP BY t.track_id, t.hash_count
         """)
-        @test all(r -> r.hash_count == r.n, counts)
+        @test all(r -> r.hash_count == r.n, res)
+        DBInterface.close!(res)
         @test length(get_indexed_paths(db)) == 6
-        close_db!(db)   # Windows can't delete the temp dir while the file is open
+        close_db!(db)
     end
 end
 
